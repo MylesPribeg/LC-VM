@@ -1,6 +1,13 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/termios.h>
+#include <sys/mman.h>
 
 //registers
 enum
@@ -56,10 +63,18 @@ enum
     TRAP_HALT = 0x25   // halt the program
 };
 
+//MMAPed registers
+enum
+{
+    KBR_S = 0xFE00, // keyboard status
+    KBR_D = 0xFE02  // keyboard data
+};
+
 #define MEMORY_MAX 65336 // 64 KB RAM
 uint16_t memory[MEMORY_MAX];
 uint16_t reg[REG_COUNT];
 
+//VM Helper Functions
 int read_file(const char* path);
 void read_program_file(FILE* file);
 uint16_t swap16(uint16_t val);
@@ -68,10 +83,16 @@ void update_cond(uint16_t r);
 void mem_write(uint16_t addr, uint16_t val);
 uint16_t mem_read(uint16_t addr);
 
+// Other functions for keyboard input
+struct termios original_tio;
+void disable_input_buffering();
+void restore_input_buffering();
+uint16_t check_key();
+void handle_interrupt(int signal);
 
 int main(int argc, const char* argv[])
 {
-    //handle input
+    // handle input
     if (argc < 2)
     {
         printf("vm [program-file1] ...\n");
@@ -84,8 +105,11 @@ int main(int argc, const char* argv[])
             exit(1);
         }
     }
+    // set terminal settings
+    signal(SIGINT, handle_interrupt);
+    disable_input_buffering();
 
-    //start VM
+    // start VM
     reg[COND] =  FL_ZRO; // one condition flag must be set
 
     const uint16_t PC_START = 0x3000;
@@ -209,7 +233,6 @@ int main(int argc, const char* argv[])
 
             case OP_LEA:
                 {
-                    printf("called LEA\n");
                     uint16_t r0 = (instr >> 9) & 0x7;
                     uint16_t pc_offset = sign_extend(instr & 0x1FF, 9);
                     reg[r0] = reg[PC] + pc_offset;
@@ -312,6 +335,9 @@ int main(int argc, const char* argv[])
         }
     }
 
+    //Restore terminal settings
+    restore_input_buffering();
+
 }
 
 
@@ -378,5 +404,50 @@ void mem_write(uint16_t addr, uint16_t val)
 
 uint16_t mem_read(uint16_t addr)
 {
+    if (addr == KBR_S)
+    {
+        if (check_key())
+        {
+            memory[KBR_S] = (1 << 15);
+            memory[KBR_D] = getchar();
+        }
+        else
+        {
+            memory[KBR_S] = 0;
+        }
+    }
     return memory[addr];
+}
+
+// Other functions for keyboard input
+void disable_input_buffering()
+{
+    tcgetattr(STDIN_FILENO, &original_tio);
+    struct termios new_tio = original_tio;
+    new_tio.c_lflag &= ~ICANON & ~ECHO;
+    tcsetattr(STDIN_FILENO, TCSANOW, &new_tio);
+}
+
+void restore_input_buffering()
+{
+    tcsetattr(STDIN_FILENO, TCSANOW, &original_tio);
+}
+
+uint16_t check_key()
+{
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(STDIN_FILENO, &readfds);
+
+    struct timeval timeout;
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 0;
+    return select(1, &readfds, NULL, NULL, &timeout) != 0;
+}
+
+void handle_interrupt(int signal)
+{
+    restore_input_buffering();
+    printf("\n");
+    exit(-2);
 }
